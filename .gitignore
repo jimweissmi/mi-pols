@@ -1,0 +1,26 @@
+# --- Python virtual environment (regenerate with: python -m venv .venv) ---
+.venv/
+venv/
+
+# --- Secrets ---
+.env
+config/secrets.env
+
+# --- Python bytecode / caches ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# --- Raw API pulls: large, re-fetchable, and can hit API ToS on redistribution ---
+# Curated Parquet + the DuckDB ARE tracked so the analysis is reproducible.
+data/raw/
+data/run.lock
+
+# --- OS / editor cruft ---
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json

@@ -1,0 +1,14 @@
+# Core data pipeline (versions pinned from the working trace venv, 2026-06)
+duckdb==1.4.3
+pandas==2.3.3
+pyarrow==22.0.0
+numpy>=2.3,<2.4   # 2.4.0 was yanked (backward-compat bug); stay on the 2.3 line
+requests==2.32.5
+python-dotenv==1.2.1
+
+# Notebooks / interactive analysis
+ipykernel==7.1.0
+
+# --- add as the project grows (see README roadmap) ---
+# jinja2            # Phase 4: HTML "ESPN" profile generation
+# legiscan          # Phase 1: fill the MI House roll-call gap (or call the REST API directly)
