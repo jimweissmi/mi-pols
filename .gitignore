@@ -14,7 +14,7 @@ __pycache__/
 .ipynb_checkpoints/
 
 # --- Raw API pulls: large, re-fetchable, and can hit API ToS on redistribution ---
-# Curated Parquet + the DuckDB ARE tracked so the analysis is reproducible.
+# Curated Parquet + the SQLite DB ARE tracked so the analysis is reproducible.
 data/raw/
 data/run.lock
 

@@ -17,15 +17,15 @@ mi-pols/
 ├── data/
 │   ├── raw/          # immutable API pulls, git-ignored (re-fetchable)
 │   ├── curated/      # Parquet: person, bill, vote_event, vote_cast (tracked)
-│   └── db/           # tracethevote.duckdb (DuckDB, query layer)
+│   └── db/           # tracethevote.sqlite (SQLite, query layer)
 ├── src/              # ingestion / ETL
 ├── notebooks/        # exploratory analysis
 ├── requirements.txt
 └── .env              # API keys (git-ignored)
 ```
 
-Architecture: **raw JSON → curated Parquet → DuckDB**. Resume-safe, rate-limit-aware,
-idempotent. Query the DB with plain SQL from Python or any DuckDB-aware tool.
+Architecture: **raw JSON → curated Parquet → SQLite**. Resume-safe, rate-limit-aware,
+idempotent. Query the DB with plain SQL from Python (`sqlite3`) or any SQLite tool.
 
 ## Setup
 

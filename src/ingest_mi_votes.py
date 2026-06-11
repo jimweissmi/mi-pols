@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import time
 import uuid
 from dataclasses import dataclass
@@ -10,7 +11,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import duckdb
 import pandas as pd
 import requests
 from dotenv import load_dotenv
@@ -25,7 +25,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 RAW_DIR = PROJECT_ROOT / "data" / "raw" / "openstates_v3"
 CURATED_DIR = PROJECT_ROOT / "data" / "curated"
-DB_PATH = PROJECT_ROOT / "data" / "db" / "tracethevote.duckdb"
+DB_PATH = PROJECT_ROOT / "data" / "db" / "tracethevote.sqlite"
 
 OPENSTATES_V3_BASE = "https://v3.openstates.org"
 JURISDICTION_NAME = "Michigan"
@@ -373,7 +373,7 @@ def build_person_table(people: List[Dict[str, Any]]) -> pd.DataFrame:
     return df
 
 
-# Define schemas so "empty" is still a real table (prevents DuckDB crash)
+# Define schemas so "empty" is still a real table (a column-less DataFrame can't be persisted)
 VOTE_EVENT_COLS = [
     "vote_event_id",
     "external_openstates_vote_id",
@@ -535,47 +535,34 @@ def write_parquet(df: pd.DataFrame, name: str) -> Path:
     return path
 
 
-def load_duckdb_replace(person_df: pd.DataFrame, bill_df: pd.DataFrame, vote_event_df: pd.DataFrame, vote_cast_df: pd.DataFrame) -> None:
-    con = duckdb.connect(str(DB_PATH))
-    con.execute("CREATE SCHEMA IF NOT EXISTS ttv;")
+def load_sqlite_replace(person_df: pd.DataFrame, bill_df: pd.DataFrame, vote_event_df: pd.DataFrame, vote_cast_df: pd.DataFrame) -> None:
+    """
+    Replace the persisted SQLite tables. SQLite has no schemas, so tables live in
+    the default namespace: person, bill, vote_event, vote_cast.
 
-    con.execute("DROP TABLE IF EXISTS ttv.person;")
-    con.execute("DROP TABLE IF EXISTS ttv.bill;")
-    con.execute("DROP TABLE IF EXISTS ttv.vote_event;")
-    con.execute("DROP TABLE IF EXISTS ttv.vote_cast;")
+    Type notes (SQLite is dynamically typed / has no native DATE):
+      - vote_date is stored as ISO 'YYYY-MM-DD' TEXT (sorts/compares correctly).
+      - counts_yes / counts_no are coerced to nullable integers.
+    """
+    ve = vote_event_df.copy()
+    for col in ("counts_yes", "counts_no"):
+        ve[col] = pd.to_numeric(ve[col], errors="coerce").astype("Int64")
 
-    con.register("person_df", person_df)
-    con.register("bill_df", bill_df)
-    con.register("vote_event_df", vote_event_df)
-    con.register("vote_cast_df", vote_cast_df)
+    con = sqlite3.connect(str(DB_PATH))
+    try:
+        person_df.to_sql("person", con, if_exists="replace", index=False)
+        bill_df.to_sql("bill", con, if_exists="replace", index=False)
+        ve.to_sql("vote_event", con, if_exists="replace", index=False)
+        vote_cast_df.to_sql("vote_cast", con, if_exists="replace", index=False)
 
-    con.execute("CREATE TABLE ttv.person AS SELECT * FROM person_df;")
-    con.execute("CREATE TABLE ttv.bill AS SELECT * FROM bill_df;")
-
-    con.execute(
-        """
-        CREATE TABLE ttv.vote_event AS
-        SELECT
-          vote_event_id,
-          external_openstates_vote_id,
-          CAST(vote_date AS DATE) AS vote_date,
-          motion_text,
-          result,
-          CAST(counts_yes AS INTEGER) AS counts_yes,
-          CAST(counts_no AS INTEGER) AS counts_no,
-          organization_name,
-          organization_classification,
-          external_openstates_bill_id,
-          bill_identifier,
-          bill_title,
-          source_url,
-          retrieved_at
-        FROM vote_event_df;
-        """
-    )
-
-    con.execute("CREATE TABLE ttv.vote_cast AS SELECT * FROM vote_cast_df;")
-    con.close()
+        # Indexes on the join keys for snappier interactive queries.
+        cur = con.cursor()
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_vote_cast_event ON vote_cast(vote_event_id);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_vote_cast_person ON vote_cast(person_id);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_vote_event_bill ON vote_event(external_openstates_bill_id);")
+        con.commit()
+    finally:
+        con.close()
 
 
 # =============================
@@ -598,7 +585,7 @@ def main() -> None:
 
         api_key = os.environ.get("OPENSTATES_API_KEY")
         if not api_key:
-            raise RuntimeError("OPENSTATES_API_KEY not found. Confirm C:\\Python313\\envs\\trace\\.env exists and is loaded.")
+            raise RuntimeError(f"OPENSTATES_API_KEY not found. Confirm {PROJECT_ROOT / '.env'} exists and is loaded.")
 
         client = OpenStatesV3Client(api_key=api_key)
 
@@ -696,12 +683,12 @@ def main() -> None:
         print(" -", p_event)
         print(" -", p_cast)
 
-        load_duckdb_replace(person_df, bill_df, vote_event_df, vote_cast_df)
-        print("\nLoaded DuckDB:", DB_PATH)
+        load_sqlite_replace(person_df, bill_df, vote_event_df, vote_cast_df)
+        print("\nLoaded SQLite:", DB_PATH)
 
-        print("\nSample query (DuckDB):")
-        print("  SELECT full_name, primary_party, chamber, district_label FROM ttv.person ORDER BY full_name LIMIT 10;")
-        print("  SELECT vote_date, organization_name, bill_identifier, result FROM ttv.vote_event ORDER BY vote_date DESC LIMIT 10;")
+        print("\nSample query (SQLite):")
+        print("  SELECT full_name, primary_party, chamber, district_label FROM person ORDER BY full_name LIMIT 10;")
+        print("  SELECT vote_date, organization_name, bill_identifier, result FROM vote_event ORDER BY vote_date DESC LIMIT 10;")
 
     finally:
         release_lock()

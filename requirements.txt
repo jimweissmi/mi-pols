@@ -1,13 +1,18 @@
 # Core data pipeline (versions pinned from the working trace venv, 2026-06)
-duckdb==1.4.3
+# Persisted store is SQLite via the stdlib `sqlite3` module — no driver dependency.
 pandas==2.3.3
 pyarrow==22.0.0
 numpy>=2.3,<2.4   # 2.4.0 was yanked (backward-compat bug); stay on the 2.3 line
 requests==2.32.5
 python-dotenv==1.2.1
 
+# Optional: ad-hoc SQL over the curated Parquet (not required by the pipeline)
+duckdb==1.4.3
+
 # Notebooks / interactive analysis
 ipykernel==7.1.0
+matplotlib>=3.10,<4      # trace_parquet_eda.ipynb: histograms / plots
+ipywidgets>=8.1,<9       # trace_parquet_eda.ipynb: interactive profiling tabs
 
 # --- add as the project grows (see README roadmap) ---
 # jinja2            # Phase 4: HTML "ESPN" profile generation

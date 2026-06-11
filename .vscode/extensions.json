@@ -2,6 +2,7 @@
   "recommendations": [
     "ms-python.python",
     "ms-toolsai.jupyter",
-    "tonka3000.duckdb-sql-tools"
+    "qwtel.sqlite-viewer",
+    "lucien-martijn.parquet-visualizer"
   ]
 }
