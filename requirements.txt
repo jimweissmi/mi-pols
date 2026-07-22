@@ -14,6 +14,8 @@ ipykernel==7.1.0
 matplotlib>=3.10,<4      # trace_parquet_eda.ipynb: histograms / plots
 ipywidgets>=8.1,<9       # trace_parquet_eda.ipynb: interactive profiling tabs
 
+# Phase 1 LegiScan ingest (src/ingest_legiscan.py) needs no new deps — it calls the
+# REST API directly with `requests` (already pinned above) and stdlib json/sqlite3.
+
 # --- add as the project grows (see README roadmap) ---
 # jinja2            # Phase 4: HTML "ESPN" profile generation
-# legiscan          # Phase 1: fill the MI House roll-call gap (or call the REST API directly)

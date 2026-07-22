@@ -35,24 +35,43 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-`.env` holds `OPENSTATES_API_KEY=...` (already present locally; not committed).
+`.env` holds API keys (not committed):
+
+- `OPENSTATES_API_KEY=...` — OpenStates v3 (person spine + bill catalog).
+- `LEGISCAN_API_KEY=...` — LegiScan (canonical roll calls; free key at legiscan.com/legiscan,
+  30k queries/month).
 
 ## Run the state ingest
+
+**Roll calls (canonical) — LegiScan.** Auto-detects the current regular MI session, pulls the
+session roster + bills + roll calls, crosswalks legislators onto the OpenStates person spine by
+(chamber, district), and rebuilds `person` / `bill` / `vote_event` / `vote_cast`. Resume-safe
+(cached raw JSON + `change_hash`), so reruns re-fetch only what changed. Start small, then lift:
+
+```powershell
+python src\ingest_legiscan.py --max-bills 15
+```
+
+**OpenStates ingest** — refreshes the people cache and bill catalog raw JSON. LegiScan supersedes
+it as the roll-call source, so this no longer owns the canonical vote tables:
 
 ```powershell
 python src\ingest_mi_votes.py --max-bills 40
 ```
 
-## Current data (as of migration)
+## Current data
 
-- 149 legislators (110 House / 37 Senate / 2 executive)
-- 40 bills, 39 vote events, 1,265 vote casts
-- Known gap: vote casts cover only ~37 distinct members (state Senate). OpenStates has
-  sparse **MI House** roll-call coverage — Phase 1 fixes this via LegiScan.
+- 152 legislators in the person spine (110 House / 38 Senate / 4 executive).
+- **Roll calls now cover both chambers** via LegiScan (103rd Legislature, 2025–2026):
+  all 110 House + 38 Senate members appear in vote casts, crosswalked onto the OpenStates
+  person spine by (chamber, district) with zero unresolved votes.
+- The former gap — OpenStates' sparse **MI House** roll-call coverage (Senate-only, ~37
+  members) — is closed. LegiScan is the canonical roll-call source; see `src/ingest_legiscan.py`.
 
 ## Roadmap
 
-1. **Solidify state spine** — add LegiScan to close the MI House roll-call gap; lift bill caps.
+1. **Solidify state spine** — *(in progress)* LegiScan ingest added
+   (`src/ingest_legiscan.py`) to close the MI House roll-call gap; lift bill caps.
 2. **Add federal** — `unitedstates/congress-legislators` + Congress.gov API (ProPublica's
    Congress API was retired July 2024; do not use it).
 3. **Funding** — FEC API (federal), OpenSecrets bulk data for industry tags (educational-use
@@ -60,3 +79,10 @@ python src\ingest_mi_votes.py --max-bills 40
 4. **HTML profiles** — Jinja2 → static per-legislator pages ("ESPN" layer).
 5. **Census + alignment** — Census ACS API + district↔county crosswalk (TIGER/Geocorr).
    Present alignment as transparent, sourced, reproducible metrics — not a black-box score.
+
+## Data sources & attribution
+
+- **Roll calls & bills**: [LegiScan](https://legiscan.com). LegiScan API data is licensed under
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); this project credits LegiScan as the
+  source wherever that data is displayed or published. Data is not redistributed in bulk.
+- **Legislator roster & bill catalog**: [OpenStates](https://openstates.org) (v3 API).
