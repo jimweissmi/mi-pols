@@ -61,12 +61,15 @@ python src\ingest_mi_votes.py --max-bills 40
 
 ## Current data
 
+Full 103rd Legislature (2025–2026) session backfilled from LegiScan:
+
 - 152 legislators in the person spine (110 House / 38 Senate / 4 executive).
-- **Roll calls now cover both chambers** via LegiScan (103rd Legislature, 2025–2026):
-  all 110 House + 38 Senate members appear in vote casts, crosswalked onto the OpenStates
-  person spine by (chamber, district) with zero unresolved votes.
-- The former gap — OpenStates' sparse **MI House** roll-call coverage (Senate-only, ~37
-  members) — is closed. LegiScan is the canonical roll-call source; see `src/ingest_legiscan.py`.
+- 3,883 bills, **2,592 roll-call vote events** (1,537 House / 1,055 Senate),
+  **107,210 vote casts** (89,588 yes / 16,773 no / 832 absent / 17 not-voting).
+- **Both chambers fully covered**: all 110 House + 38 Senate members appear in vote casts,
+  crosswalked onto the OpenStates person spine by (chamber, district) with **zero unresolved
+  votes**. The former gap — OpenStates' sparse **MI House** roll-call coverage (Senate-only,
+  ~37 members) — is closed. LegiScan is the canonical roll-call source (`src/ingest_legiscan.py`).
 
 ## Roadmap
 
