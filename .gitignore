@@ -18,6 +18,15 @@ __pycache__/
 data/raw/
 data/run.lock
 
+# One-time safety copy written by src/migrate_stable_ids.py
+data/curated_pre_stable_ids/
+
+# The SQLite query layer is DERIVED from data/curated/*.parquet (which IS tracked) and
+# is rebuilt by src/build_db.py. It is not committed: the federal backfill took it past
+# 100 MiB, GitHub's hard per-file limit. It lives in %OneDrive%/trace/ so it syncs
+# between machines without entering git history. Override with TRACE_DB_PATH in .env.
+data/db/
+
 # --- OS / editor cruft ---
 .DS_Store
 Thumbs.db

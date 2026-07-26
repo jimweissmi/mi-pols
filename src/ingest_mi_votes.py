@@ -1,15 +1,37 @@
+r"""
+OpenStates v3 ingest — person spine + bill catalog raw cache.
+
+This script owns exactly two things:
+
+  1. the **person spine** (`build_person_table`), which ingest_legiscan.py crosswalks
+     LegiScan legislators onto by (chamber, district); and
+  2. the **raw JSON cache** under data/raw/openstates_v3/ (people, bills, bill detail).
+
+It deliberately does **not** write the curated vote tables. OpenStates has sparse MI
+*House* roll-call coverage, so LegiScan is the canonical roll-call source — see
+ingest_legiscan.py. This script used to rebuild person/bill/vote_event/vote_cast with
+an OpenStates-shaped schema, which meant running it silently overwrote the LegiScan
+backfill with sparser, differently-shaped data. That write path is gone.
+
+The OpenStates vote payloads are still saved to raw JSON (include=votes), so a future
+cross-validation pass against LegiScan can be rebuilt from disk without re-fetching.
+
+    python src\ingest_mi_votes.py --max-bills 40
+    python src\ingest_mi_votes.py --refresh-people    # refresh the spine cache
+
+Requires OPENSTATES_API_KEY in .env.
+"""
 from __future__ import annotations
 
 import argparse
 import json
 import os
-import sqlite3
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import pandas as pd
 import requests
@@ -23,9 +45,43 @@ from dotenv import load_dotenv
 # so the script keeps working regardless of where the project lives.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
+# Loaded at import (not just in main) so TRACE_DB_PATH set in .env is visible to
+# resolve_db_path() below, and to every module that imports DB_PATH from here.
+load_dotenv(PROJECT_ROOT / ".env")
+
 RAW_DIR = PROJECT_ROOT / "data" / "raw" / "openstates_v3"
 CURATED_DIR = PROJECT_ROOT / "data" / "curated"
-DB_PATH = PROJECT_ROOT / "data" / "db" / "tracethevote.sqlite"
+
+
+def resolve_db_path() -> Path:
+    """
+    Where the SQLite query layer lives.
+
+    The DB is a *derived* artifact — `data/curated/*.parquet` is the tracked source of
+    truth and rebuilds it (see src/build_db.py). It is deliberately kept OUT of the
+    repo: the federal backfill pushed it past 100 MiB, which is GitHub's hard
+    per-file limit, and committing a regenerable binary that large would bloat history
+    permanently.
+
+    Resolution order:
+      1. TRACE_DB_PATH        — explicit override (set it in .env)
+      2. %OneDrive%/trace/    — syncs the DB between machines without going near git
+      3. data/db/             — local fallback (git-ignored) when OneDrive is absent
+    """
+    override = os.environ.get("TRACE_DB_PATH")
+    if override:
+        return Path(override).expanduser()
+
+    onedrive = os.environ.get("OneDrive") or os.environ.get("OneDriveConsumer")
+    if onedrive:
+        root = Path(onedrive).expanduser()
+        if root.exists():
+            return root / "trace" / "tracethevote.sqlite"
+
+    return PROJECT_ROOT / "data" / "db" / "tracethevote.sqlite"
+
+
+DB_PATH = resolve_db_path()
 
 OPENSTATES_V3_BASE = "https://v3.openstates.org"
 JURISDICTION_NAME = "Michigan"
@@ -56,8 +112,22 @@ def now_utc_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
-def new_uuid() -> str:
-    return str(uuid.uuid4())
+# Fixed namespace for UUIDv5 surrogate keys. NEVER change this value: it would
+# renumber every id in the curated tables and break incremental merges.
+STABLE_ID_NAMESPACE = uuid.UUID("9f8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d")
+
+
+def stable_id(kind: str, *parts: Any) -> str:
+    """
+    Deterministic surrogate key derived from a row's natural key.
+
+    Reruns must yield the SAME id for the same real-world row. Random uuid4()
+    surrogates renumbered every table on every run, which (a) made incremental
+    merges impossible — nothing could be matched against what was already stored —
+    and (b) would break Phase 4's per-legislator page URLs on each rebuild.
+    """
+    key = ":".join([kind, *(str(p) for p in parts)])
+    return str(uuid.uuid5(STABLE_ID_NAMESPACE, key))
 
 
 def safe_filename(s: str) -> str:
@@ -331,6 +401,22 @@ def fetch_bill_detail_by_uuid(client: OpenStatesV3Client, bill_uuid: str) -> Dic
 # =============================
 # TRANSFORMS
 # =============================
+# Declared so an empty spine still yields a real (typed, correctly ordered) table
+# rather than a 0x0 DataFrame that silently reshapes everything downstream.
+PERSON_COLS = [
+    "person_id",
+    "external_openstates_person_id",
+    "full_name",
+    "given_name",
+    "family_name",
+    "primary_party",
+    "chamber",
+    "district_label",
+    "source_url",
+    "retrieved_at",
+]
+
+
 def build_person_table(people: List[Dict[str, Any]]) -> pd.DataFrame:
     retrieved_at = now_utc_iso()
     rows = []
@@ -356,7 +442,9 @@ def build_person_table(people: List[Dict[str, Any]]) -> pd.DataFrame:
 
         rows.append(
             {
-                "person_id": new_uuid(),
+                # Keyed on the OpenStates id where present; fall back to the name so
+                # id-less rows don't all collide on a single "None" key.
+                "person_id": stable_id("person", "openstates", coalesce(ext_id, full_name)),
                 "external_openstates_person_id": ext_id,
                 "full_name": full_name,
                 "given_name": given_name,
@@ -369,161 +457,8 @@ def build_person_table(people: List[Dict[str, Any]]) -> pd.DataFrame:
             }
         )
 
-    df = pd.DataFrame(rows).drop_duplicates(subset=["external_openstates_person_id"])
-    return df
-
-
-# Define schemas so "empty" is still a real table (a column-less DataFrame can't be persisted)
-VOTE_EVENT_COLS = [
-    "vote_event_id",
-    "external_openstates_vote_id",
-    "vote_date",
-    "motion_text",
-    "result",
-    "counts_yes",
-    "counts_no",
-    "organization_name",
-    "organization_classification",
-    "external_openstates_bill_id",
-    "bill_identifier",
-    "bill_title",
-    "source_url",
-    "retrieved_at",
-]
-
-VOTE_CAST_COLS = [
-    "vote_cast_id",
-    "vote_event_id",
-    "person_id",
-    "external_openstates_person_id",
-    "voter_name",
-    "position",
-    "source_url",
-    "retrieved_at",
-]
-
-BILL_COLS = [
-    "bill_id",
-    "external_openstates_bill_id",
-    "identifier",
-    "title",
-    "retrieved_at",
-]
-
-
-def build_vote_tables_from_bill_details(
-    bill_details: List[Dict[str, Any]],
-    person_map: Dict[str, str],
-) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    retrieved_at = now_utc_iso()
-    vote_event_rows = []
-    vote_cast_rows = []
-    bill_rows = []
-
-    seen_bill_ids = set()
-
-    for bd in bill_details:
-        ext_bill_id = coalesce(bd.get("id"), bd.get("_id"))
-        bill_identifier = coalesce(bd.get("identifier"))
-        bill_title = coalesce(bd.get("title"))
-
-        if ext_bill_id and ext_bill_id not in seen_bill_ids:
-            seen_bill_ids.add(ext_bill_id)
-            bill_rows.append(
-                {
-                    "bill_id": new_uuid(),
-                    "external_openstates_bill_id": ext_bill_id,
-                    "identifier": bill_identifier,
-                    "title": bill_title,
-                    "retrieved_at": retrieved_at,
-                }
-            )
-
-        votes = bd.get("votes") or []
-        if not isinstance(votes, list):
-            votes = []
-
-        for v in votes:
-            ext_vote_id = coalesce(v.get("id"), v.get("_id"))
-            vote_date = parse_date_yyyy_mm_dd(coalesce(v.get("start_date"), v.get("date")))
-            motion_text = coalesce(v.get("motion_text"), v.get("motion"))
-            result = coalesce(v.get("result"), v.get("outcome"))
-
-            org = v.get("organization") or {}
-            organization_name = coalesce(org.get("name"), v.get("organization_name"))
-            organization_classification = coalesce(org.get("classification"), v.get("organization_classification"), v.get("chamber"))
-
-            counts_yes = None
-            counts_no = None
-            counts = v.get("counts") or []
-            if isinstance(counts, list):
-                for c in counts:
-                    opt = (c.get("option") or "").lower()
-                    val = c.get("value")
-                    if opt in ("yes", "yea", "y"):
-                        counts_yes = val
-                    if opt in ("no", "nay", "n"):
-                        counts_no = val
-
-            source_url = None
-            sources = v.get("sources") or bd.get("sources") or []
-            if isinstance(sources, list) and sources:
-                if isinstance(sources[0], str):
-                    source_url = sources[0]
-                elif isinstance(sources[0], dict):
-                    source_url = sources[0].get("url")
-
-            vote_event_id = new_uuid()
-            vote_event_rows.append(
-                {
-                    "vote_event_id": vote_event_id,
-                    "external_openstates_vote_id": ext_vote_id,
-                    "vote_date": vote_date,
-                    "motion_text": motion_text,
-                    "result": result,
-                    "counts_yes": counts_yes,
-                    "counts_no": counts_no,
-                    "organization_name": organization_name,
-                    "organization_classification": organization_classification,
-                    "external_openstates_bill_id": ext_bill_id,
-                    "bill_identifier": bill_identifier,
-                    "bill_title": bill_title,
-                    "source_url": source_url,
-                    "retrieved_at": retrieved_at,
-                }
-            )
-
-            casts = v.get("votes") or v.get("roll_call") or []
-            if not isinstance(casts, list):
-                casts = []
-
-            for c in casts:
-                option = coalesce(c.get("option"), c.get("vote"), c.get("position"))
-                voter = c.get("voter") or {}
-
-                ext_person_id = coalesce(voter.get("id"), c.get("voter_id"), c.get("person_id"))
-                voter_name = coalesce(voter.get("name"), c.get("voter_name"), c.get("name"))
-
-                person_id = person_map.get(ext_person_id)
-
-                vote_cast_rows.append(
-                    {
-                        "vote_cast_id": new_uuid(),
-                        "vote_event_id": vote_event_id,
-                        "person_id": person_id,
-                        "external_openstates_person_id": ext_person_id,
-                        "voter_name": voter_name,
-                        "position": option,
-                        "source_url": source_url,
-                        "retrieved_at": retrieved_at,
-                    }
-                )
-
-    vote_event_df = pd.DataFrame(vote_event_rows, columns=VOTE_EVENT_COLS)
-    vote_cast_df = pd.DataFrame(vote_cast_rows, columns=VOTE_CAST_COLS)
-    bill_df = pd.DataFrame(bill_rows, columns=BILL_COLS).drop_duplicates(subset=["external_openstates_bill_id"])
-
-    return vote_event_df, vote_cast_df, bill_df
+    df = pd.DataFrame(rows, columns=PERSON_COLS)
+    return df.drop_duplicates(subset=["external_openstates_person_id"]).reset_index(drop=True)
 
 
 # =============================
@@ -533,36 +468,6 @@ def write_parquet(df: pd.DataFrame, name: str) -> Path:
     path = CURATED_DIR / f"{name}.parquet"
     df.to_parquet(path, index=False)
     return path
-
-
-def load_sqlite_replace(person_df: pd.DataFrame, bill_df: pd.DataFrame, vote_event_df: pd.DataFrame, vote_cast_df: pd.DataFrame) -> None:
-    """
-    Replace the persisted SQLite tables. SQLite has no schemas, so tables live in
-    the default namespace: person, bill, vote_event, vote_cast.
-
-    Type notes (SQLite is dynamically typed / has no native DATE):
-      - vote_date is stored as ISO 'YYYY-MM-DD' TEXT (sorts/compares correctly).
-      - counts_yes / counts_no are coerced to nullable integers.
-    """
-    ve = vote_event_df.copy()
-    for col in ("counts_yes", "counts_no"):
-        ve[col] = pd.to_numeric(ve[col], errors="coerce").astype("Int64")
-
-    con = sqlite3.connect(str(DB_PATH))
-    try:
-        person_df.to_sql("person", con, if_exists="replace", index=False)
-        bill_df.to_sql("bill", con, if_exists="replace", index=False)
-        ve.to_sql("vote_event", con, if_exists="replace", index=False)
-        vote_cast_df.to_sql("vote_cast", con, if_exists="replace", index=False)
-
-        # Indexes on the join keys for snappier interactive queries.
-        cur = con.cursor()
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_vote_cast_event ON vote_cast(vote_event_id);")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_vote_cast_person ON vote_cast(person_id);")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_vote_event_bill ON vote_event(external_openstates_bill_id);")
-        con.commit()
-    finally:
-        con.close()
 
 
 # =============================
@@ -600,7 +505,6 @@ def main() -> None:
         print("People fetched:", len(people))
 
         person_df = build_person_table(people)
-        person_map = dict(zip(person_df["external_openstates_person_id"], person_df["person_id"]))
 
         # ---- Bills ----
         max_bills = int(args.max_bills)
@@ -659,36 +563,19 @@ def main() -> None:
         print(f"Bill detail fetch done. ok={len(bill_details)} cache={used_cache} 404={skipped_404} other={skipped_other}")
         print(f"See log: {errors_log}")
 
-        vote_event_df, vote_cast_df, bill_df = build_vote_tables_from_bill_details(bill_details, person_map)
+        # ---- Report only ----
+        # This script does NOT write the curated tables. It refreshes the raw cache and
+        # the person spine; ingest_legiscan.py reads that spine and owns person / bill /
+        # vote_event / vote_cast. Writing them here would clobber the LegiScan backfill
+        # with a sparser, OpenStates-shaped schema.
+        os_votes = sum(len(bd.get("votes") or []) for bd in bill_details)
 
-        print("Vote events extracted:", len(vote_event_df))
-        print("Vote casts extracted:", len(vote_cast_df))
-
-        unknown = int(vote_cast_df["person_id"].isna().sum()) if len(vote_cast_df) else 0
-        print("\nQA:")
-        print("person rows:", len(person_df))
-        print("bill rows:", len(bill_df))
-        print("vote_event rows:", len(vote_event_df))
-        print("vote_cast rows:", len(vote_cast_df))
-        print("vote_cast with unknown person_id:", unknown)
-
-        p_person = write_parquet(person_df, "person")
-        p_bill = write_parquet(bill_df, "bill")
-        p_event = write_parquet(vote_event_df, "vote_event")
-        p_cast = write_parquet(vote_cast_df, "vote_cast")
-
-        print("\nWrote Parquet:")
-        print(" -", p_person)
-        print(" -", p_bill)
-        print(" -", p_event)
-        print(" -", p_cast)
-
-        load_sqlite_replace(person_df, bill_df, vote_event_df, vote_cast_df)
-        print("\nLoaded SQLite:", DB_PATH)
-
-        print("\nSample query (SQLite):")
-        print("  SELECT full_name, primary_party, chamber, district_label FROM person ORDER BY full_name LIMIT 10;")
-        print("  SELECT vote_date, organization_name, bill_identifier, result FROM vote_event ORDER BY vote_date DESC LIMIT 10;")
+        print("\nQA (raw cache refreshed — no curated tables written):")
+        print("person spine rows available:", len(person_df))
+        print("bill detail payloads cached:", len(bill_details))
+        print("OpenStates vote payloads seen (not ingested):", os_votes)
+        print(f"\nRaw JSON: {RAW_DIR}")
+        print("Build the curated tables with:  python src\\ingest_legiscan.py")
 
     finally:
         release_lock()

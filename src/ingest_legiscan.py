@@ -39,13 +39,14 @@ from dotenv import load_dotenv
 from ingest_mi_votes import (  # noqa: E402
     coalesce,
     now_utc_iso,
-    new_uuid,
+    stable_id,
     safe_filename,
     parse_date_yyyy_mm_dd,
     append_line,
     load_people_from_cache,
     build_person_table,
     write_parquet,
+    PERSON_COLS,
     PROJECT_ROOT,
     CURATED_DIR,
     DB_PATH,
@@ -280,16 +281,42 @@ def build_legiscan_person_index(session_people: List[Dict[str, Any]]) -> Dict[in
     return idx
 
 
+# person schema = OpenStates spine columns + the LegiScan crosswalk key. Pinned so the
+# column order can't drift depending on which branch appended rows.
+PERSON_CROSSWALK_COLS = PERSON_COLS + ["external_legiscan_person_id"]
+
+
+class EmptySpineError(RuntimeError):
+    """Raised when the OpenStates person spine is missing or empty."""
+
+
 def build_person_table_with_crosswalk(
     openstates_people: List[Dict[str, Any]],
     ls_person_index: Dict[int, Dict[str, Any]],
+    allow_missing_spine: bool = False,
 ) -> Tuple[pd.DataFrame, Dict[int, str]]:
     """
     person = OpenStates spine (reuses build_person_table) enriched with
     external_legiscan_person_id via (chamber, district) match; LegiScan-only people appended.
 
     Returns (person_df, ls_people_id -> internal person_id map).
+
+    Raises EmptySpineError when the spine is empty unless allow_missing_spine=True.
+    An empty spine is almost always a missing raw cache (data/raw/ is git-ignored), and
+    it used to degrade *silently*: every LegiScan legislator fell through to the
+    "no OpenStates match" branch, producing a person table with no OpenStates ids, no
+    source_url, and no given/family names. Failing loudly beats publishing that.
     """
+    if not openstates_people and not allow_missing_spine:
+        raise EmptySpineError(
+            "OpenStates person spine is empty — refusing to build a person table with no "
+            "spine (it would drop OpenStates ids, source_url, and given/family names).\n"
+            "The raw cache under data/raw/openstates_v3/people/ is git-ignored, so a fresh "
+            "clone has none. Populate it first:\n"
+            "    python src\\ingest_mi_votes.py --refresh-people\n"
+            "Or pass --allow-missing-spine to build a LegiScan-only person table on purpose."
+        )
+
     person_df = build_person_table(openstates_people).copy()
     person_df["external_legiscan_person_id"] = pd.NA
 
@@ -313,7 +340,10 @@ def build_person_table_with_crosswalk(
             ls_to_internal[pid] = person_df.at[ridx, "person_id"]
         else:
             # LegiScan legislator with no OpenStates match — append so their casts resolve.
-            internal_id = new_uuid()
+            # Keyed on the LegiScan people_id, so the id survives reruns. (If this person
+            # later gains an OpenStates match they re-key onto the spine id — a one-time
+            # change, not per-run churn.)
+            internal_id = stable_id("person", "legiscan", pid)
             ls_to_internal[pid] = internal_id
             appended_rows.append(
                 {
@@ -334,6 +364,7 @@ def build_person_table_with_crosswalk(
     if appended_rows:
         person_df = pd.concat([person_df, pd.DataFrame(appended_rows)], ignore_index=True)
 
+    person_df = person_df.reindex(columns=PERSON_CROSSWALK_COLS)
     return person_df, ls_to_internal
 
 
@@ -370,6 +401,9 @@ VOTE_EVENT_COLS = [
 VOTE_CAST_COLS = [
     "vote_cast_id",
     "vote_event_id",
+    # Carried on the cast itself so the row has a self-contained natural key
+    # (roll call, legislator) and can be merged without trusting a surrogate.
+    "external_legiscan_rollcall_id",
     "person_id",
     "external_legiscan_person_id",
     "voter_name",
@@ -378,6 +412,20 @@ VOTE_CAST_COLS = [
     "source",
     "retrieved_at",
 ]
+
+# Natural keys used to merge a partial run into what's already stored. These are
+# external LegiScan ids, never surrogates, so a merge survives an id-scheme change.
+NATURAL_KEYS = {
+    "bill": ["external_legiscan_bill_id"],
+    "vote_event": ["external_legiscan_rollcall_id"],
+    "vote_cast": ["external_legiscan_rollcall_id", "external_legiscan_person_id"],
+}
+
+TABLE_COLS = {
+    "bill": BILL_COLS,
+    "vote_event": VOTE_EVENT_COLS,
+    "vote_cast": VOTE_CAST_COLS,
+}
 
 
 def _chamber_from_id(chamber_id: Any, chamber: Any) -> Optional[str]:
@@ -416,7 +464,7 @@ def build_vote_tables(
             seen_bills.add(ext_bill_id)
             bill_rows.append(
                 {
-                    "bill_id": new_uuid(),
+                    "bill_id": stable_id("bill", "legiscan", ext_bill_id),
                     "external_legiscan_bill_id": str(ext_bill_id),
                     "identifier": bill_identifier,
                     "title": bill_title,
@@ -439,7 +487,7 @@ def build_vote_tables(
             passed = rc.get("passed")
             result = "pass" if passed in (1, "1", True) else ("fail" if passed in (0, "0", False) else None)
 
-            vote_event_id = new_uuid()
+            vote_event_id = stable_id("vote_event", "legiscan", rc_id)
             vote_event_rows.append(
                 {
                     "vote_event_id": vote_event_id,
@@ -473,8 +521,11 @@ def build_vote_tables(
                 )
                 vote_cast_rows.append(
                     {
-                        "vote_cast_id": new_uuid(),
+                        # One cast per (roll call, legislator) — re-fetching a corrected
+                        # roll call replaces the old row instead of duplicating it.
+                        "vote_cast_id": stable_id("vote_cast", "legiscan", rc_id, pid),
                         "vote_event_id": vote_event_id,
+                        "external_legiscan_rollcall_id": str(rc_id),
                         "person_id": ls_to_internal.get(pid),
                         "external_legiscan_person_id": str(pid) if pid is not None else None,
                         "voter_name": voter_name,
@@ -488,6 +539,122 @@ def build_vote_tables(
     bill_df = pd.DataFrame(bill_rows, columns=BILL_COLS).drop_duplicates(subset=["external_legiscan_bill_id"])
     vote_event_df = pd.DataFrame(vote_event_rows, columns=VOTE_EVENT_COLS)
     vote_cast_df = pd.DataFrame(vote_cast_rows, columns=VOTE_CAST_COLS)
+    return bill_df, vote_event_df, vote_cast_df
+
+
+# =============================
+# MERGE (incremental upsert)
+# =============================
+def read_stored(name: str, columns: List[str]) -> pd.DataFrame:
+    """Load the stored curated Parquet for `name`, conformed to the current schema."""
+    path = CURATED_DIR / f"{name}.parquet"
+    if not path.exists():
+        return pd.DataFrame(columns=columns)
+    stored = pd.read_parquet(path)
+    missing = [c for c in columns if c not in stored.columns]
+    extra = [c for c in stored.columns if c not in columns]
+    if missing or extra:
+        print(f"  note: stored {name}.parquet schema differs "
+              f"(missing={missing or '-'}, dropped={extra or '-'})")
+
+    # Without its natural key a stored table can't be matched against this run, and
+    # merging would silently collapse every stored row into one null-keyed row.
+    key_missing = [c for c in NATURAL_KEYS[name] if c not in stored.columns]
+    if key_missing and not stored.empty:
+        raise RuntimeError(
+            f"Stored {name}.parquet predates the natural-key schema (missing {key_missing}). "
+            "Merging it would destroy the stored rows. Migrate it once with:\n"
+            "    python src\\migrate_stable_ids.py\n"
+            "or discard the stored rows with --rebuild."
+        )
+    return stored.reindex(columns=columns)
+
+
+def upsert(name: str, new_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Merge this run's rows into the stored table on the table's natural key.
+
+    A run capped by --max-bills covers only part of the session. The old behaviour
+    replaced the whole table, so `--max-bills 15` turned a 3,883-bill backfill into
+    15 bills. Merging keeps prior coverage and lets a capped run extend it.
+    """
+    columns = TABLE_COLS[name]
+    key = NATURAL_KEYS[name]
+    new_df = new_df.reindex(columns=columns)
+
+    stored = read_stored(name, columns)
+    if stored.empty:
+        return new_df.reset_index(drop=True)
+
+    combined = pd.concat([stored, new_df], ignore_index=True)
+    # keep="last" => this run's version of a row wins over the stored one.
+    combined = combined.drop_duplicates(subset=key, keep="last").reset_index(drop=True)
+    return combined
+
+
+def normalize_ids(
+    bill_df: pd.DataFrame,
+    vote_event_df: pd.DataFrame,
+    vote_cast_df: pd.DataFrame,
+    ls_to_internal: Dict[int, str],
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """
+    Re-derive every surrogate key from its natural key, across merged rows.
+
+    This keeps the merge idempotent and migrates rows written by earlier versions of
+    this script, which used random uuid4() surrogates. Those ids can never be matched
+    on re-ingest, so without this pass a merge would leave the table permanently
+    split between old-scheme and new-scheme rows.
+    """
+    def _to_people_id(v: Any) -> Optional[int]:
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return None
+
+    bill_df = bill_df.copy()
+    bill_df["bill_id"] = [
+        stable_id("bill", "legiscan", b) if pd.notna(b) else None
+        for b in bill_df["external_legiscan_bill_id"]
+    ]
+
+    vote_event_df = vote_event_df.copy()
+    vote_event_df["vote_event_id"] = [
+        stable_id("vote_event", "legiscan", r) if pd.notna(r) else None
+        for r in vote_event_df["external_legiscan_rollcall_id"]
+    ]
+
+    vote_cast_df = vote_cast_df.copy()
+    rc_ids = vote_cast_df["external_legiscan_rollcall_id"]
+    p_ids = vote_cast_df["external_legiscan_person_id"]
+    vote_cast_df["vote_cast_id"] = [
+        stable_id("vote_cast", "legiscan", r, p) if pd.notna(r) else None
+        for r, p in zip(rc_ids, p_ids)
+    ]
+    vote_cast_df["vote_event_id"] = [
+        stable_id("vote_event", "legiscan", r) if pd.notna(r) else None
+        for r in rc_ids
+    ]
+    # Re-point casts at the current person spine where the roster resolves them;
+    # keep the stored value otherwise so a partial roster can't blank existing links.
+    vote_cast_df["person_id"] = [
+        ls_to_internal.get(_to_people_id(p), existing)
+        for p, existing in zip(p_ids, vote_cast_df["person_id"])
+    ]
+    return bill_df, vote_event_df, vote_cast_df
+
+
+def sort_curated(
+    bill_df: pd.DataFrame, vote_event_df: pd.DataFrame, vote_cast_df: pd.DataFrame
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Deterministic row order so re-runs produce reviewable Parquet diffs."""
+    bill_df = bill_df.sort_values("external_legiscan_bill_id", kind="stable").reset_index(drop=True)
+    vote_event_df = vote_event_df.sort_values(
+        ["vote_date", "external_legiscan_rollcall_id"], kind="stable"
+    ).reset_index(drop=True)
+    vote_cast_df = vote_cast_df.sort_values(
+        ["external_legiscan_rollcall_id", "external_legiscan_person_id"], kind="stable"
+    ).reset_index(drop=True)
     return bill_df, vote_event_df, vote_cast_df
 
 
@@ -516,6 +683,7 @@ def load_sqlite_replace(
         cur.execute("CREATE INDEX IF NOT EXISTS idx_vote_cast_person ON vote_cast(person_id);")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_vote_event_bill ON vote_event(external_legiscan_bill_id);")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_person_legiscan ON person(external_legiscan_person_id);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_vote_cast_rollcall ON vote_cast(external_legiscan_rollcall_id);")
         con.commit()
     finally:
         con.close()
@@ -527,8 +695,10 @@ def load_sqlite_replace(
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="LegiScan ingest — canonical MI roll calls.")
     p.add_argument("--session-id", type=int, default=None, help="LegiScan session_id (default: auto-detect current regular MI session).")
-    p.add_argument("--max-bills", type=int, default=DEFAULT_MAX_BILLS, help="Cap bills fetched this run (keeps first runs small).")
+    p.add_argument("--max-bills", type=int, default=DEFAULT_MAX_BILLS, help="Cap bills fetched this run (merged into stored coverage; does not truncate it).")
     p.add_argument("--state", type=str, default=STATE, help="Two-letter state (default MI).")
+    p.add_argument("--rebuild", action="store_true", help="Discard stored curated rows and rebuild from this run alone (default: merge into what's stored).")
+    p.add_argument("--allow-missing-spine", action="store_true", help="Build a LegiScan-only person table when the OpenStates spine cache is absent (default: abort).")
     return p.parse_args()
 
 
@@ -570,7 +740,9 @@ def main() -> None:
         # ---- Person spine (OpenStates) + crosswalk ----
         openstates_people = load_people_from_cache()
         print("OpenStates people (cache):", len(openstates_people))
-        person_df, ls_to_internal = build_person_table_with_crosswalk(openstates_people, ls_person_index)
+        person_df, ls_to_internal = build_person_table_with_crosswalk(
+            openstates_people, ls_person_index, allow_missing_spine=args.allow_missing_spine
+        )
         matched = int(person_df["external_legiscan_person_id"].notna().sum())
         print(f"Person rows: {len(person_df)} | crosswalked to LegiScan: {matched}")
 
@@ -624,18 +796,39 @@ def main() -> None:
         save_change_hash_cache(change_cache)
         print(f"Fetched {len(bills)} bills, {len(roll_calls_by_id)} roll calls.")
 
-        # ---- Build + persist ----
+        # ---- Build ----
         bill_df, vote_event_df, vote_cast_df = build_vote_tables(
             bills, roll_calls_by_id, ls_to_internal, ls_person_index
         )
+        fetched = (len(bill_df), len(vote_event_df), len(vote_cast_df))
 
+        # ---- Merge into stored coverage ----
+        if args.rebuild:
+            print("\n--rebuild: discarding stored curated rows.")
+        else:
+            print("\nMerging into stored curated tables...")
+            bill_df = upsert("bill", bill_df)
+            vote_event_df = upsert("vote_event", vote_event_df)
+            vote_cast_df = upsert("vote_cast", vote_cast_df)
+
+        bill_df, vote_event_df, vote_cast_df = normalize_ids(
+            bill_df, vote_event_df, vote_cast_df, ls_to_internal
+        )
+        bill_df, vote_event_df, vote_cast_df = sort_curated(bill_df, vote_event_df, vote_cast_df)
+
+        # ---- QA ----
         unknown = int(vote_cast_df["person_id"].isna().sum()) if len(vote_cast_df) else 0
-        print("\nQA:")
-        print("person rows:", len(person_df))
-        print("bill rows:", len(bill_df))
-        print("vote_event rows:", len(vote_event_df))
-        print("vote_cast rows:", len(vote_cast_df))
+        orphans = 0
+        if len(vote_cast_df):
+            orphans = int((~vote_cast_df["vote_event_id"].isin(vote_event_df["vote_event_id"])).sum())
+
+        print("\nQA (this run -> stored total):")
+        print(f"person rows:     {len(person_df)}")
+        print(f"bill rows:       {fetched[0]} -> {len(bill_df)}")
+        print(f"vote_event rows: {fetched[1]} -> {len(vote_event_df)}")
+        print(f"vote_cast rows:  {fetched[2]} -> {len(vote_cast_df)}")
         print("vote_cast with unknown person_id:", unknown)
+        print("vote_cast orphaned from vote_event:", orphans)
         if len(vote_event_df):
             print("vote_event by chamber:")
             print(vote_event_df["chamber"].value_counts(dropna=False).to_string())

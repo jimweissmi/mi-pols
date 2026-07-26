@@ -9,6 +9,9 @@ python-dotenv==1.2.1
 # Optional: ad-hoc SQL over the curated Parquet (not required by the pipeline)
 duckdb==1.4.3
 
+# Tests (pure transform coverage: python -m pytest)
+pytest>=8.4,<9
+
 # Notebooks / interactive analysis
 ipykernel==7.1.0
 matplotlib>=3.10,<4      # trace_parquet_eda.ipynb: histograms / plots
