@@ -40,6 +40,9 @@ then `%OneDrive%/trace/`, then `data/db/` — all three git-ignored. Don't re-ad
 - [src/ingest_federal.py](src/ingest_federal.py) **owns** `fed_person`, `fed_term`,
   `fed_bill`, `fed_vote_event`, `fed_vote_cast` — Michigan's US House + Senate
   delegation. It touches no state table.
+- [src/ingest_fec.py](src/ingest_fec.py) **owns** `fec_candidate`, `fec_committee`,
+  `fec_candidate_committee`, `fec_contribution` — committee money to that delegation.
+  It reads `fed_person.parquet` and writes no federal or state table.
 
 LegiScan legislators are crosswalked onto the OpenStates spine by `(chamber, district)`.
 `district_number()` normalizes `"HD-005"` and `"5"` to `"5"` so the join lands.
@@ -85,6 +88,33 @@ without trusting a surrogate. New tables should follow this.
 **Fail loudly on a missing spine.** An empty OpenStates spine raises `EmptySpineError`
 rather than quietly producing a person table with no OpenStates ids, no `source_url`,
 and no given/family names. `data/raw/` is git-ignored, so a fresh clone has no spine.
+
+## Money: never SUM(transaction_amt)
+
+`fec_contribution` holds three different kinds of money, distinguished by `direction`:
+
+| direction | codes | what it is |
+|---|---|---|
+| `contribution` | 24K, 24Z, 24P, 24U, 24T | money **to** the campaign |
+| `independent_for` | 24E, 24F | spent supporting them, not campaign-controlled |
+| `independent_against` | **24A, 24N** | spent to **defeat** them |
+| `coordinated_party` / `other` | 24C / 24G, 24H, 24I, 24R | party coordination, transfers |
+
+`SUM(transaction_amt)` across a member's rows reports money spent to beat them as
+money backing them. That's why `contribution_amt` exists — it is null unless
+`direction = 'contribution'`, so the ordinary "what did this donor give" query is
+right by construction. Sum `contribution_amt`, or filter on `direction`, always.
+Unknown transaction codes classify as `other`, never into the funding bucket.
+
+Two more traps: contributions from a member's **own** committee are flagged
+`is_self_committee` and excluded from the `fed_top_donors` view (a campaign
+transferring its own money is not a donor); and **negative amounts are real** refunds
+and redesignations, so never `abs()` them.
+
+`pas2` is **committee** money only. Individual donors are in the `indiv` bulk file
+(~4 GB for 2024 alone, ~15 GB over ten cycles) and are deliberately out of scope —
+the OpenFEC `schedule_a` route needs an api.data.gov key. Don't imply the tables show
+total fundraising; they show organizational money.
 
 ## Editorial constraint
 

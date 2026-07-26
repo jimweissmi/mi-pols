@@ -127,6 +127,55 @@ Query across both jurisdictions through the SQL views `person_all`,
 Every roll call in each chamber is stored as an event, but only *Michigan* members'
 casts — that's what keeps a 20-year backfill at ~194k rows instead of tens of millions.
 
+## Run the FEC ingest
+
+Committee money to the same delegation, for the ten election cycles that seated
+Congresses 110–119. Also **keyless** — FEC bulk data is public domain:
+
+```powershell
+python src\ingest_fec.py                # cycles 2006-2024
+python src\ingest_fec.py --cycles 2024  # one cycle
+```
+
+It reads `fed_person.parquet` and joins on the FEC candidate ids already stored there,
+so run `ingest_federal.py` first.
+
+| table | grain | natural key |
+|---|---|---|
+| `fec_candidate` | tracked member × cycle, as FEC registered them | `cand_id, cycle` |
+| `fec_committee` | contributing committee × cycle, incl. its sponsoring org | `cmte_id, cycle` |
+| `fec_candidate_committee` | which committees a member controls | `cand_id, cmte_id, cycle` |
+| `fec_contribution` | one itemized transaction | `sub_id` (FEC's own id) |
+
+Two SQL views sit on top: `fed_funding_by_cycle` (totals per member/cycle/direction)
+and `fed_top_donors` (contributions only, own committees excluded).
+
+### Read `direction` before you sum anything
+
+`fec_contribution` holds three different kinds of money:
+
+| direction | codes | what it is |
+|---|---|---|
+| `contribution` | 24K, 24Z, 24P, 24U, 24T | money **to** the campaign |
+| `independent_for` | 24E, 24F | spent supporting them, not campaign-controlled |
+| `independent_against` | **24A, 24N** | spent to **defeat** them |
+| `coordinated_party` / `other` | 24C / 24G, 24H, 24I, 24R | party coordination, transfers |
+
+This is not a footnote. Across these ten cycles, `SUM(transaction_amt)` totals
+**$449.4M**, but actual contributions are **$144.4M** — and **$207.1M of the rest was
+spent trying to defeat these members**. Summing blindly reports opposition money as
+funding.
+
+So `contribution_amt` is null unless `direction = 'contribution'`. **Sum
+`contribution_amt`**, and the common case is right by construction. Also note:
+transactions from a member's own committee are flagged `is_self_committee` and
+excluded from `fed_top_donors`; negative rows are real refunds — never `abs()` them.
+
+> **What this is not:** `pas2` is *committee* money. Individual donors are itemized in
+> FEC's `indiv` bulk file (~4 GB for 2024 alone) and are **out of scope** here, so these
+> tables are not total fundraising. The OpenFEC `schedule_a` API is the route for
+> individual donors and needs a free api.data.gov key.
+
 ## Tests
 
 Offline — no API key, no network, no writes to `data/`:
@@ -160,6 +209,16 @@ Full 103rd Legislature (2025–2026) session backfilled from LegiScan:
 - Members who switched chamber (Peters, Slotkin) or party (Amash, Mitchell) resolve to a
   **single** `fed_person`, so a profile shows one continuous record.
 
+**Federal campaign finance — cycles 2006–2024** (`src/ingest_fec.py`):
+
+- **104,729 itemized transactions** from **15,481 committees**, with **zero unresolved
+  members** and a donor committee named on every row (74,292 also carry a sponsoring org).
+- **$144.4M in actual contributions** — against **$207.1M spent to defeat** these members
+  and $88.9M spent independently supporting them. A naive `SUM(transaction_amt)` would
+  report all $449.4M as "funding".
+- `fed_donor_vote_context` joins donor totals to votes by policy area, bridging FEC cycle
+  to Congress through `fed_term`.
+
 ## Roadmap
 
 1. **Solidify state spine** — *(done)* LegiScan ingest (`src/ingest_legiscan.py`) closed
@@ -170,21 +229,19 @@ Full 103rd Legislature (2025–2026) session backfilled from LegiScan:
    (ProPublica's Congress API was retired July 2024; do not use it.) *Remaining gap:*
    Voteview carries `bill_number` and the vote question, but no bill **titles** — those
    need the Congress.gov API (free key) behind an opt-in `--enrich-bills` flag.
-3. **Funding** — federal first, since Phase 2 already stores the join keys
-   (`fed_person.fec_candidate_ids`, `fed_term.fec_cycle`):
-   - `cn` / `ccl` / `cm` bulk files → candidate → committee linkage per cycle.
-   - `pas2` bulk (PAC → candidate contributions): small, complete back to 2006, and the
-     highest-signal table for "who funds this member".
-   - Itemized individual contributions (`indiv` bulk, or OpenFEC `schedule_a` filtered to
-     the member's committees) → employer/occupation aggregates.
-   - OpenSecrets industry tags are an *optional* overlay (educational-use license —
+3. **Funding** — *(federal committee money done)* `src/ingest_fec.py` ingests FEC bulk
+   `cn`/`ccl`/`cm`/`pas2` for cycles 2006–2024 and joins on the ids Phase 2 stored.
+   *Remaining:*
+   - Itemized **individual** contributions — OpenFEC `schedule_a` filtered to each
+     member's committees (needs a free api.data.gov key; the `indiv` bulk file is
+     ~15 GB across ten cycles, so the API is the right route).
+   - OpenSecrets industry tags as an *optional* overlay (educational-use license —
      check the terms before publishing, and never redistribute in bulk).
    - MI SOS / MERTS for state-level money is the hardest source; do it last.
-4. **Link donors to votes** — a `contribution` table keyed to `fed_person_id` + `fec_cycle`
-   joins to `fed_vote_cast` through `fed_term`. Per the editorial constraint below, this
-   surfaces **co-occurrence with links**, never a causal claim: "X gave $N in cycle C;
-   here are the member's votes on bills in that industry, each linked to its roll call."
-   No auto-generated influence scores.
+4. **Link donors to votes** — *(done for federal)* the `fed_donor_vote_context` view
+   bridges cycle → Congress through `fed_term`, putting a donor's total beside the
+   member's votes by policy area. Strictly **co-occurrence with links**, never a causal
+   claim, per the editorial constraint. No influence scores, and there must not be any.
 5. **HTML profiles** — Jinja2 → static per-legislator pages ("ESPN" layer).
 6. **Census + alignment** — Census ACS API + district↔county crosswalk (TIGER/Geocorr).
    Present alignment as transparent, sourced, reproducible metrics — not a black-box score.
@@ -198,6 +255,9 @@ Full 103rd Legislature (2025–2026) session backfilled from LegiScan:
 - **Federal legislator spine & id crosswalk**:
   [`unitedstates/congress-legislators`](https://github.com/unitedstates/congress-legislators)
   — public domain (CC0).
+- **Campaign finance**: [Federal Election Commission](https://www.fec.gov/data/browse-data/?tab=bulk-data)
+  bulk data — a US government work and therefore public domain. Figures link back to the
+  committee's page on fec.gov.
 - **Federal roll calls**: [Voteview](https://voteview.com), Lewis, Jeffrey B., Keith Poole,
   Howard Rosenthal, Adam Boche, Aaron Rudkin, and Luke Sonnet (2025), *Voteview:
   Congressional Roll-Call Votes Database*. Cite Voteview wherever this data is displayed.

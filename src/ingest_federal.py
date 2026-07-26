@@ -867,14 +867,19 @@ def enrich_bills(bill_df: pd.DataFrame, dl: Downloader, verbose: bool = True) ->
 # =============================
 # MERGE (incremental upsert)
 # =============================
-def read_stored(name: str, columns: List[str]) -> pd.DataFrame:
-    """Load a stored curated Parquet, conformed to the current schema."""
+def read_stored_table(name: str, columns: List[str], key: List[str]) -> pd.DataFrame:
+    """
+    Load a stored curated Parquet, conformed to `columns`.
+
+    Generic over the table so ingest_fec can reuse it rather than growing a third
+    copy of this logic (ingest_legiscan has the first).
+    """
     path = CURATED_DIR / f"{name}.parquet"
     if not path.exists():
         return pd.DataFrame(columns=columns)
     stored = pd.read_parquet(path)
 
-    key_missing = [c for c in NATURAL_KEYS[name] if c not in stored.columns]
+    key_missing = [c for c in key if c not in stored.columns]
     if key_missing and not stored.empty:
         raise RuntimeError(
             f"Stored {name}.parquet is missing its natural key {key_missing}. "
@@ -884,31 +889,50 @@ def read_stored(name: str, columns: List[str]) -> pd.DataFrame:
     return stored.reindex(columns=columns)
 
 
-def upsert(name: str, new_df: pd.DataFrame) -> pd.DataFrame:
+def merge_table(
+    name: str,
+    new_df: pd.DataFrame,
+    columns: List[str],
+    key: List[str],
+    preserve: Optional[List[str]] = None,
+) -> pd.DataFrame:
     """
     Merge this run's rows into the stored table on its natural key.
 
-    Same contract as ingest_legiscan.upsert: a narrow run (say --start-congress 118)
-    extends stored coverage rather than truncating a full 10-Congress backfill to two.
+    Same contract as ingest_legiscan.upsert: a narrow run extends stored coverage
+    rather than truncating it. `preserve` names columns where a stored non-null value
+    survives a run that produced a null (e.g. bill titles on an un-enriched run).
     """
-    columns = TABLE_COLS[name]
-    key = NATURAL_KEYS[name]
     new_df = new_df.reindex(columns=columns)
 
-    stored = read_stored(name, columns)
+    stored = read_stored_table(name, columns, key)
     if stored.empty:
         return new_df.reset_index(drop=True)
 
     combined = pd.concat([stored, new_df], ignore_index=True)
 
-    # Carry a stored non-null value onto this run's row where the run has none, so a
-    # cheap un-enriched run can extend coverage without discarding enrichment.
-    preserve = [c for c in PRESERVE_ON_NULL.get(name, []) if c in combined.columns]
-    if preserve:
-        combined[preserve] = combined.groupby(key, dropna=False)[preserve].ffill()
+    keep = [c for c in (preserve or []) if c in combined.columns]
+    if keep:
+        combined[keep] = combined.groupby(key, dropna=False)[keep].ffill()
 
     # keep="last" => this run's version of a row wins over the stored one.
     return combined.drop_duplicates(subset=key, keep="last").reset_index(drop=True)
+
+
+def read_stored(name: str, columns: List[str]) -> pd.DataFrame:
+    """Table-aware wrapper over read_stored_table for this module's tables."""
+    return read_stored_table(name, columns, NATURAL_KEYS[name])
+
+
+def upsert(name: str, new_df: pd.DataFrame) -> pd.DataFrame:
+    """Table-aware wrapper over merge_table for this module's tables."""
+    return merge_table(
+        name,
+        new_df,
+        TABLE_COLS[name],
+        NATURAL_KEYS[name],
+        PRESERVE_ON_NULL.get(name),
+    )
 
 
 def sort_curated(name: str, df: pd.DataFrame) -> pd.DataFrame:
